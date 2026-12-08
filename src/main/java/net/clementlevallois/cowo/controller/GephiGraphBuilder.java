@@ -20,6 +20,10 @@ public class GephiGraphBuilder {
     private static final Object GEPHI_LOCK = new Object();
 
     public String build(DataManager dm, CowoConfig config, JobNotifier notifier) {
+        return build(dm, config, (CowoProgress) notifier);
+    }
+
+    public String build(DataManager dm, CowoConfig config, CowoProgress notifier) {
 
         // 1. Calculate Co-occurrences (Safe to do outside lock)
         notifier.report(CowoStage.COOCCURRENCES);
@@ -41,7 +45,15 @@ public class GephiGraphBuilder {
         // 3. Gephi Critical Section
         notifier.report(CowoStage.ADDING_NODES);
 
+        try (GraphProgress delivery = new GraphProgress(notifier)) {
+            return buildInWorkspace(dm, config, finalCoocs, coocsStringified, nodesInEdgesStringified, delivery);
+        }
+    }
+
+    private String buildInWorkspace(DataManager dm, CowoConfig config, Multiset<Cooc> finalCoocs,
+            Multiset<String> coocsStringified, Multiset<String> nodesInEdgesStringified, GraphProgress delivery) {
         synchronized (GEPHI_LOCK) {
+            CowoProgress.checkCancellation();
             ProjectController pc = Lookup.getDefault().lookup(ProjectController.class);
             Project project = pc.newProject();
             try {
@@ -88,17 +100,19 @@ public class GephiGraphBuilder {
                 }
 
                 // Add Edges
-                notifier.report(CowoStage.ADDING_EDGES);
+                delivery.report(CowoStage.ADDING_EDGES);
                 buildEdges(graph, finalCoocs, coocsStringified, nodesMap, removedNodes, dm, config, countPairsCol);
 
                 // Layout
-                notifier.report(CowoStage.LAYOUT);
+                delivery.report(CowoStage.LAYOUT);
                 applyLayout(gm, config.historicalDefaults);
 
                 // Export
-                notifier.report(CowoStage.EXPORTING);
+                delivery.report(CowoStage.EXPORTING);
                 return export(workspace, config.historicalDefaults);
 
+            } catch (java.util.concurrent.CancellationException ex) {
+                throw ex;
             } catch (Exception e) {
                 Exceptions.printStackTrace(e);
                 throw new IllegalStateException("Graph generation failed", e);
@@ -260,6 +274,7 @@ public class GephiGraphBuilder {
         try {
             long start = System.nanoTime();
             while (layout.canAlgo() && System.nanoTime() - start < durationMillis * 1_000_000L) {
+                CowoProgress.checkCancellation();
                 layout.goAlgo();
             }
         } finally {

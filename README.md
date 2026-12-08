@@ -12,9 +12,9 @@ You can find the archived version of this older version [here](https://github.co
 
 ## Java API
 
-Call `CowoFunction.analyze(CowoConfig)` with numbered input lines, language codes, stopwords and graph options. It returns GEXF text on success and a string beginning with `Error during analysis: ` on failure. The overload accepting a `JobNotifier` propagates analysis exceptions. A standalone call needs no callback URL.
+Call `CowoFunction.analyze(CowoConfig)` with numbered input lines, language codes, stopwords and graph options. It returns GEXF text on success and a string beginning with `Error during analysis: ` on failure. For ordered progress and exception handling, pass a `CowoProgress` listener to `analyze(config, listener)`. A listener receives one `CowoStage` per stage reached. Use `CowoProgress.NONE` to propagate failures without reporting progress. Interrupting the analysis thread cancels at stage or layout checkpoints and preserves the interrupt flag.
 
-`TextMiningService` prepares and counts terms using the [lightweight lemmatizer](https://github.com/seinecle/umigon-lemmatizer-lightweight) and [Umigon stopwords](https://github.com/seinecle/umigon-static-files). `GephiGraphBuilder` counts co-occurrences, builds the graph and exports it. Concurrent Cowo jobs can analyze text independently. They take the same lock while creating, laying out and exporting their Gephi projects.
+`TextMiningService` prepares and counts terms using the [lightweight lemmatizer](https://github.com/seinecle/umigon-lemmatizer-lightweight) and [Umigon stopwords](https://github.com/seinecle/umigon-static-files). `GephiGraphBuilder` counts co-occurrences, builds the graph and exports it. Concurrent Cowo jobs can analyze text independently. They take the same lock while creating, laying out and exporting their Gephi projects. During that section a per-job worker delivers progress. Analysis waits for its own outstanding notifications after releasing the lock, so the caller can send its completion message after the final progress update.
 
 ## Dense graphs
 
@@ -24,7 +24,7 @@ If more than 50,000 pairs survive, the graph keeps at most 50 times the number o
 
 ## Compatibility and checks
 
-In December 2025 the original HTTP route kept the old Java implementation when the workflow route adopted `CowoConfig`. Both routes now use this engine. The original route selects `CowoConfig.historical()` for its text filtering, ForceAtlas2 layout and GEXF export settings, and `JobNotifier.historical(...)` for its callback messages. The deprecated Java class `CowoFunction_god_class` forwards existing callers to the same engine. Make changes to text or graph processing in the shared classes.
+In December 2025 the original HTTP route kept the old Java implementation when the workflow route adopted `CowoConfig`. Both routes now use this engine. The original route selects `CowoConfig.historical()` for its text filtering, ForceAtlas2 layout and GEXF export settings, and supplies a listener using `CowoProgress.forMessages(true, sender)` for the original callback messages and percentages. The workflow uses `false` for localized messages. The application owns HTTP delivery. The library retains `JobNotifier` for existing Java callers. The deprecated Java class `CowoFunction_god_class` forwards existing callers to the same engine. Make changes to text or graph processing in the shared classes.
 
 Run `mvn clean test` from the repository root. The [graph tests](src/test/java/net/clementlevallois/cowo/controller/CowoGraphTest.java) check lemmatized labels through both Java entry points and exercise the dense-graph cutoff with 50,403 candidate pairs.
 

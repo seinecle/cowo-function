@@ -1,7 +1,7 @@
 package net.clementlevallois.cowo.controller;
 
 /** Progress reported by the analysis and its two existing callback formats. */
-enum CowoStage {
+public enum CowoStage {
     TOKENIZATION("tokenization", 15, "🪓 starting tokenization"),
     NGRAMS("ngrams", 20, "🖇️ entering ngram addition"),
     STOPWORDS_INIT("stopwords_init", 25, "🧹 initializing the stopword removal"),

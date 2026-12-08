@@ -5,8 +5,15 @@ import java.util.TreeMap;
 
 public class CowoFunction {
 
-    private String callbackUrl = "";
-    private String jobId = "";
+    private CowoProgress progress;
+
+    public CowoFunction() {
+        this(CowoProgress.NONE);
+    }
+
+    public CowoFunction(CowoProgress progress) {
+        this.progress = java.util.Objects.requireNonNull(progress);
+    }
 
     // Main kept for testing purposes
     public static void main(String[] args) {
@@ -22,7 +29,9 @@ public class CowoFunction {
      */
     public String analyze(CowoConfig config) {
         try {
-            return analyze(config, new JobNotifier(callbackUrl, jobId));
+            return analyze(config, progress);
+        } catch (java.util.concurrent.CancellationException ex) {
+            throw ex;
         } catch (Exception e) {
             e.printStackTrace();
             return "Error during analysis: " + e.getMessage();
@@ -31,8 +40,17 @@ public class CowoFunction {
 
     /** Runs the common analysis with the caller's progress reporter and propagates failures. */
     public String analyze(CowoConfig config, JobNotifier notifier) {
-        DataManager data = new TextMiningService().process(config, notifier);
-        return new GephiGraphBuilder().build(data, config, notifier);
+        return analyze(config, (CowoProgress) notifier);
+    }
+
+    public String analyze(CowoConfig config, CowoProgress notifier) {
+        CowoProgress.checkCancellation();
+        CowoProgress progress = stage -> {
+            CowoProgress.checkCancellation();
+            notifier.report(stage);
+        };
+        DataManager data = new TextMiningService().process(config, progress);
+        return new GephiGraphBuilder().build(data, config, progress);
     }
 
     /**
@@ -50,7 +68,6 @@ public class CowoFunction {
     }
     
     public void setSessionIdAndCallbackURL(String url, String id) {
-        this.callbackUrl = url;
-        this.jobId = id;
+        this.progress = new JobNotifier(url, id);
     }
 }

@@ -5,6 +5,12 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.StringJoiner;
 import java.util.TreeMap;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
 import javax.xml.stream.XMLStreamReader;
@@ -15,6 +21,59 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class CowoGraphTest {
+
+    @Test
+    void blockedProgressListenerDoesNotHoldTheGraphLock() throws Exception {
+        CountDownLatch listenerStarted = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        List<CowoStage> stages = new ArrayList<>();
+        CowoProgress listener = stage -> {
+            stages.add(stage);
+            if (stage == CowoStage.ADDING_EDGES) {
+                listenerStarted.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new CancellationException();
+                }
+            }
+        };
+        try (var jobs = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = jobs.submit(() -> new CowoFunction().analyze(smallCorpus(), listener));
+            try {
+                assertTrue(listenerStarted.await(15, TimeUnit.SECONDS));
+                var second = jobs.submit(() -> new CowoFunction().analyze(smallCorpus(), CowoProgress.NONE));
+                assertEquals(Set.of("galaxy", "telescope"), nodeLabels(second.get(10, TimeUnit.SECONDS)));
+            } finally {
+                release.countDown();
+            }
+            assertEquals(Set.of("galaxy", "telescope"), nodeLabels(first.get(10, TimeUnit.SECONDS)));
+            assertEquals(List.of(CowoStage.ADDING_EDGES, CowoStage.LAYOUT, CowoStage.EXPORTING),
+                    stages.subList(stages.size() - 3, stages.size()));
+        }
+    }
+
+    @Test
+    void interruptedAnalysisPreservesTheInterrupt() {
+        CowoConfig config = smallCorpus();
+        try {
+            Thread.currentThread().interrupt();
+            assertThrows(CancellationException.class, () -> new CowoFunction().analyze(config));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private CowoConfig smallCorpus() {
+        CowoConfig config = CowoConfig.historical();
+        TreeMap<Integer, String> lines = new TreeMap<>();
+        lines.put(1, "telescopes galaxies");
+        lines.put(2, "telescopes galaxies");
+        config.setArguments(lines, "en", Set.of(), 3, false, false, false, false, 1, 1, "none", 1, true);
+        return config;
+    }
 
     @Test
     void bothEntrypointsExportLemmatizedNodes() throws Exception {

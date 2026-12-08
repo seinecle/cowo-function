@@ -27,6 +27,10 @@ public class TextMiningService {
     }
 
     public DataManager process(CowoConfig config, JobNotifier notifier) {
+        return process(config, (CowoProgress) notifier);
+    }
+
+    public DataManager process(CowoConfig config, CowoProgress notifier) {
         DataManager dm = new DataManager();
 
         // 1. Cleaning
