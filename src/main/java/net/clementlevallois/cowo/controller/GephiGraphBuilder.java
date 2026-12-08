@@ -9,6 +9,7 @@ import org.gephi.io.exporter.api.ExportController;
 import org.gephi.io.exporter.plugin.ExporterGEXF;
 import org.gephi.layout.plugin.forceAtlas2.ForceAtlas2;
 import org.gephi.layout.plugin.forceAtlas2.ForceAtlas2Builder;
+import org.gephi.project.api.Project;
 import org.gephi.project.api.ProjectController;
 import org.gephi.project.api.Workspace;
 import org.openide.util.Exceptions;
@@ -21,11 +22,11 @@ public class GephiGraphBuilder {
     public String build(DataManager dm, CowoConfig config, JobNotifier notifier) {
 
         // 1. Calculate Co-occurrences (Safe to do outside lock)
-        notifier.notify("🧠 calculating cooccurrences", 75);
+        notifier.report(CowoStage.COOCCURRENCES);
         Multiset<Cooc> listCoocTotal = calculateCoocs(dm, config);
 
         // 2. Filter Edges
-        notifier.notify("🧹 cleaning edges", 80);
+        notifier.report(CowoStage.CLEANING_EDGES);
         Multiset<Cooc> finalCoocs = filterCoocs(listCoocTotal);
 
         Multiset<String> coocsStringified = new Multiset<>();
@@ -38,19 +39,21 @@ public class GephiGraphBuilder {
         }
 
         // 3. Gephi Critical Section
-        notifier.notify("⚽ adding nodes to graph", 85);
+        notifier.report(CowoStage.ADDING_NODES);
 
         synchronized (GEPHI_LOCK) {
             ProjectController pc = Lookup.getDefault().lookup(ProjectController.class);
-            if (pc.getCurrentProject() != null) {
-                pc.closeCurrentProject();
-            }
-            pc.newProject();
-            Workspace workspace = pc.getCurrentWorkspace();
-
+            Project project = pc.newProject();
             try {
+                Workspace workspace = project.getCurrentWorkspace();
                 GraphModel gm = Lookup.getDefault().lookup(GraphController.class).getGraphModel(workspace);
-                workspace.getProject().getProjectMetadata().setAuthor("nocodefunctions.com");
+                if (config.historicalDefaults) {
+                    project.getProjectMetadata().setAuthor("created with nocodefunctions.com");
+                    project.getProjectMetadata().setDescription("language: " + config.languageCodes
+                            + "; lemmatization: " + config.lemmatize);
+                } else {
+                    project.getProjectMetadata().setAuthor("nocodefunctions.com");
+                }
                 gm.getGraph().clear();
 
                 // Setup Columns
@@ -85,24 +88,22 @@ public class GephiGraphBuilder {
                 }
 
                 // Add Edges
-                notifier.notify("🔗 adding edges", 90);
+                notifier.report(CowoStage.ADDING_EDGES);
                 buildEdges(graph, finalCoocs, coocsStringified, nodesMap, removedNodes, dm, config, countPairsCol);
 
                 // Layout
-                notifier.notify("🗺️ applying layout", 95);
-                applyLayout(gm);
+                notifier.report(CowoStage.LAYOUT);
+                applyLayout(gm, config.historicalDefaults);
 
                 // Export
-                notifier.notify("🛥️ exporting", 98);
-                return export(workspace);
+                notifier.report(CowoStage.EXPORTING);
+                return export(workspace, config.historicalDefaults);
 
             } catch (Exception e) {
                 Exceptions.printStackTrace(e);
-                return "Error in graph generation";
+                throw new IllegalStateException("Graph generation failed", e);
             } finally {
-                if (pc.getCurrentProject() != null) {
-                    pc.closeCurrentProject();
-                }
+                pc.removeProject(project);
             }
         }
     }
@@ -137,15 +138,30 @@ public class GephiGraphBuilder {
 
     private Multiset<Cooc> filterCoocs(Multiset<Cooc> raw) {
         int min = 1;
-        if (raw.getSize() > 110_000) {
+        if (raw.getSize() >= 110_000) {
             min = 4;
-        } else if (raw.getSize() > 80_000) {
+        } else if (raw.getSize() >= 80_000) {
             min = 3;
-        } else if (raw.getSize() > 50_000) {
+        } else if (raw.getSize() >= 50_000) {
             min = 2;
         }
 
         List<Map.Entry<Cooc, Integer>> sorted = raw.sortDesckeepAboveMinFreq(raw, min);
+        if (sorted.size() > 50_000) {
+            Set<String> labels = new HashSet<>();
+            for (Map.Entry<Cooc, Integer> entry : sorted) {
+                labels.add(entry.getKey().a.getOriginalFormLemmatized());
+                labels.add(entry.getKey().b.getOriginalFormLemmatized());
+            }
+            int budget = labels.size() * 50;
+            if (sorted.size() > budget) {
+                // Stable tie-breaking makes the same corpus retain the same edges.
+                sorted.sort(Map.Entry.<Cooc, Integer>comparingByValue().reversed()
+                        .thenComparing(entry -> entry.getKey().a.getOriginalFormLemmatized())
+                        .thenComparing(entry -> entry.getKey().b.getOriginalFormLemmatized()));
+                sorted = sorted.subList(0, budget);
+            }
+        }
         Multiset<Cooc> filtered = new Multiset<>();
         for (Map.Entry<Cooc, Integer> e : sorted) {
             filtered.addSeveral(e.getKey(), e.getValue());
@@ -195,6 +211,27 @@ public class GephiGraphBuilder {
                 weight = (double) count * 10 / maxCount;
             }
 
+            Edge existingEdge = graph.getEdge(n1, n2);
+            if (existingEdge == null) {
+                existingEdge = graph.getEdge(n2, n1);
+            }
+
+            if (existingEdge != null) {
+                Number existingCount = (Number) existingEdge.getAttribute(countCol);
+                int mergedCount = (existingCount != null ? existingCount.intValue() : 0) + count;
+                existingEdge.setAttribute(countCol, mergedCount);
+                existingEdge.setWeight(Math.max(existingEdge.getWeight(), weight));
+                if ("pmi".equals(config.typeCorrection)) {
+                    Number existingPmi = (Number) existingEdge.getAttribute("pmi");
+                    float mergedPmi = (float) Math.max(
+                            existingPmi != null ? existingPmi.doubleValue() : 0d,
+                            pmiMap.get(c.toString())
+                    );
+                    existingEdge.setAttribute("pmi", mergedPmi);
+                }
+                continue;
+            }
+
             Edge e = graph.getModel().factory().newEdge(n1, n2, 0, weight, false);
             e.setAttribute(countCol, count);
             if ("pmi".equals(config.typeCorrection)) {
@@ -204,34 +241,55 @@ public class GephiGraphBuilder {
         }
     }
 
-    private void applyLayout(GraphModel gm) {
+    private void applyLayout(GraphModel gm, boolean historicalDefaults) {
         ForceAtlas2 layout = new ForceAtlas2(new ForceAtlas2Builder());
         layout.setGraphModel(gm);
         layout.resetPropertiesValues();
         layout.setScalingRatio(50d);
         layout.setAdjustSizes(false);
         layout.setBarnesHutOptimize(true);
-        layout.initAlgo();
-
-        long start = System.currentTimeMillis();
-        // Dynamic duration based on graph size could be added here
-        while (layout.canAlgo() && (System.currentTimeMillis() - start) < 3000) {
-            layout.goAlgo();
+        long durationMillis = 3000;
+        if (historicalDefaults) {
+            Graph graph = gm.getGraph();
+            durationMillis = historicalLayoutMillis(graph.getNodeCount() + graph.getEdgeCount());
+            layout.setThreadsCount(Runtime.getRuntime().availableProcessors() * 2 - 1);
+            layout.setJitterTolerance(2d);
+            layout.setBarnesHutTheta(2d);
         }
-        layout.endAlgo();
+        layout.initAlgo();
+        try {
+            long start = System.nanoTime();
+            while (layout.canAlgo() && System.nanoTime() - start < durationMillis * 1_000_000L) {
+                layout.goAlgo();
+            }
+        } finally {
+            layout.endAlgo();
+        }
     }
 
-    private String export(Workspace ws) {
+    private static long historicalLayoutMillis(int graphSize) {
+        if (graphSize < 500) return 300;
+        if (graphSize < 1000) return 750;
+        if (graphSize < 5000) return 2000;
+        return 3000;
+    }
+
+    private String export(Workspace ws, boolean historicalDefaults) {
         try (StringWriter sw = new StringWriter()) {
             ExportController ec = Lookup.getDefault().lookup(ExportController.class);
             ExporterGEXF exporter = (ExporterGEXF) ec.getExporter("gexf");
             exporter.setWorkspace(ws);
             exporter.setExportDynamic(false);
             exporter.setExportPosition(true);
+            if (historicalDefaults) {
+                exporter.setExportMeta(true);
+                exporter.setExportSize(false);
+                exporter.setExportColors(false);
+            }
             ec.exportWriter(sw, exporter);
             return sw.toString();
         } catch (Exception e) {
-            return "";
+            throw new IllegalStateException("Could not export GEXF", e);
         }
     }
 }

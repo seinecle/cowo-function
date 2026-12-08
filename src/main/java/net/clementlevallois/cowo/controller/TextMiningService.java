@@ -1,17 +1,10 @@
 package net.clementlevallois.cowo.controller;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.ObjectInputStream;
-import java.io.ObjectOutputStream;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import net.clementlevallois.lemmatizerlightweight.Lemmatizer;
 import net.clementlevallois.stopwords.StopWordsRemover;
 import net.clementlevallois.stopwords.Stopwords;
 import net.clementlevallois.umigon.model.NGram;
@@ -26,8 +19,8 @@ import net.clementlevallois.utils.TextCleaningOps;
 
 public class TextMiningService {
 
-    private static final HttpClient SHARED_CLIENT = HttpClient.newHttpClient();
     private static final int MOST_FREQUENT_TERMS = 2_000;
+    private static boolean stopwordRuntimeValidated;
 
     static {
         UmigonTokenizer.initialize();
@@ -42,9 +35,12 @@ public class TextMiningService {
         dm.setMapOfLines(new TreeMap<>(intermediaryMap));
 
         List<String> languages = Arrays.asList(config.languageCodes.split(","));
+        if (!config.historicalDefaults) {
+            validateStopwordRuntimeOnce();
+        }
 
         // 2. Tokenization
-        notifier.notify("🪓 starting tokenization", 15);
+        notifier.report(CowoStage.TOKENIZATION);
         dm.getOriginalStringsPerLine().entrySet().parallelStream().forEach(entry -> {
             List<TextFragment> tokenized = UmigonTokenizer.tokenize(entry.getValue().toLowerCase().trim(), new HashSet<>());
 
@@ -54,11 +50,8 @@ public class TextMiningService {
                 TextFragment last = tokenized.get(tokenized.size() - 1);
                 if (first.getOriginalForm().equals("(") && last.getOriginalForm().equals(")")) {
                     String s = tokenized.stream().map(Object::toString).reduce("", String::concat);
-                    if (s.chars().anyMatch(Character::isLowerCase)) {
-                        keep = true;
-                    } else {
-                        keep = false;
-                    }
+                    boolean hasLowercase = s.chars().anyMatch(Character::isLowerCase);
+                    keep = config.historicalDefaults ? !hasLowercase : hasLowercase;
                 }
             }
             if (keep) {
@@ -67,7 +60,7 @@ public class TextMiningService {
         });
 
         // 3. N-Grams
-        notifier.notify("🖇️ entering ngram addition", 20);
+        notifier.report(CowoStage.NGRAMS);
         for (Map.Entry<Integer, List<TextFragment>> entry : dm.getTextFragmentsPerLine().entrySet()) {
             Set<String> stringifiedNGrams = new HashSet<>();
             List<NGram> nGramsForOneLine = new ArrayList<>();
@@ -92,19 +85,20 @@ public class TextMiningService {
         }
 
         // 4. Stopwords Init
-        notifier.notify("🧹 initializing stopword removal", 25);
+        notifier.report(CowoStage.STOPWORDS_INIT);
         List<StopWordsRemover> stopwordRemovers = initStopwordRemovers(languages, config);
 
         // 5. Redundant NGrams
-        notifier.notify("➿ removing redundant ngrams", 30);
+        notifier.report(CowoStage.REDUNDANT_NGRAMS);
         Multiset<String> multisetNGrams = new Multiset<>();
-        dm.getListOfnGramsGlobal().parallelStream()
+        dm.getListOfnGramsGlobal().stream()
                 .map(n -> n.getCleanedAndStrippedNgramIfCondition(config.flattenToAscii))
                 .forEach(multisetNGrams::addOne);
 
         int minOcc = calculateMinOcc(multisetNGrams.getSize(), config.minTermFreq);
         multisetNGrams.getInternalMap().entrySet().removeIf(e -> e.getValue() < minOcc);
 
+        notifier.report(CowoStage.REMOVE_REDUNDANT);
         Set<String> languageStopwords = new HashSet<>();
         for (String lang : languages) {
             languageStopwords.addAll(Stopwords.getStopWords(lang).get("long"));
@@ -119,32 +113,37 @@ public class TextMiningService {
         dm.setListOfnGramsGlobal(keptNGrams);
 
         // 6. Stopwords Removal Run 1
-        notifier.notify("🗑️ removing stopwords (1)", 40);
+        notifier.report(CowoStage.STOPWORDS_FIRST);
         removeStopwords(dm, stopwordRemovers, false);
 
         // 7. Capping
-        notifier.notify("🧢 capping to 10k terms", 45);
+        notifier.report(CowoStage.CAPPING);
         Multiset<NGram> capMultiset = new Multiset<>();
         capMultiset.addAllFromListOrSet(dm.getListOfnGramsGlobal());
         dm.setListOfnGramsGlobal(capMultiset.keepMostfrequent(capMultiset, 10_000).toListOfAllOccurrences());
 
         // 8. Lemmatization
-        notifier.notify("💇 entering lemmatization", 50);
-        applyLemmatization(dm, languages, config);
+        notifier.report(CowoStage.LEMMATIZATION);
+        boolean useLemmatizer = config.lemmatize && (!config.historicalDefaults ||
+                languages.contains("en") || languages.contains("fr") || languages.contains("es"));
+        applyLemmatization(dm, config.flattenToAscii, useLemmatizer, config.languageCodes);
+        if (config.lemmatize) {
+            notifier.report(CowoStage.LEMMATIZED);
+        }
 
         // 9. Stopwords Removal Run 2
-        notifier.notify("🧺 second round of stopwords", 60);
+        notifier.report(CowoStage.STOPWORDS_SECOND);
         removeStopwords(dm, stopwordRemovers, true);
 
         // 10. Small words / digits
-        notifier.notify("✏️ cleaning small words", 65);
+        notifier.report(CowoStage.SMALL_WORDS);
         dm.setListOfnGramsGlobal(dm.getListOfnGramsGlobal().parallelStream()
                 .filter(n -> n.getOriginalFormLemmatized().length() >= config.minCharNumber
                 && !n.getOriginalFormLemmatized().matches(".*\\d.*"))
                 .collect(Collectors.toList()));
 
         // 11. Counting
-        notifier.notify("🖩 counting ngrams", 70);
+        notifier.report(CowoStage.COUNTING);
         Map<NGram, Long> topEntries = countAndDeduplicate(dm.getListOfnGramsGlobal(), config.minTermFreq);
         dm.setnGramsAndGlobalCount(topEntries);
 
@@ -152,6 +151,17 @@ public class TextMiningService {
     }
 
     // --- Private Helpers ---
+    static synchronized void validateStopwordRuntimeOnce() {
+        if (!stopwordRuntimeValidated) {
+            Stopwords.validateRequiredStopwordResources("en", "fr");
+            stopwordRuntimeValidated = true;
+        }
+    }
+
+    static synchronized void resetStopwordRuntimeValidationForTests() {
+        stopwordRuntimeValidated = false;
+    }
+
     private List<StopWordsRemover> initStopwordRemovers(List<String> languages, CowoConfig config) {
         List<StopWordsRemover> removers = new ArrayList<>();
         for (String lang : languages) {
@@ -202,62 +212,14 @@ public class TextMiningService {
         dm.setListOfnGramsGlobal(filtered);
     }
 
-    private void applyLemmatization(DataManager dm, List<String> languages, CowoConfig config) {
-        if (!config.lemmatize) {
-            for (NGram n : dm.getListOfnGramsGlobal()) {
-                n.setOriginalFormLemmatized(n.getCleanedAndStrippedNgramIfCondition(config.flattenToAscii));
-            }
-            return;
+    static void applyLemmatization(DataManager data, boolean flattenToAscii, boolean enabled, String languageCodes) {
+        Lemmatizer lemmatizer = enabled ? new Lemmatizer(languageCodes) : null;
+        Map<String, String> lemmas = data.getStringifiedCleanedAndStrippedNGramToLemmatizedForm();
+        for (NGram ngram : data.getListOfnGramsGlobal()) {
+            String term = ngram.getCleanedAndStrippedNgramIfCondition(flattenToAscii);
+            String lemma = enabled ? lemmas.computeIfAbsent(term, lemmatizer::lemmatize) : term;
+            ngram.setOriginalFormLemmatized(lemma);
         }
-
-        // Prepare map for API
-        TreeMap<Integer, String> inputMap = new TreeMap<>();
-        Set<String> candidates = new HashSet<>();
-        for (NGram n : dm.getListOfnGramsGlobal()) {
-            candidates.add(n.getCleanedAndStrippedNgramIfCondition(config.flattenToAscii));
-        }
-        int i = 0;
-        for (String s : candidates) {
-            inputMap.put(i++, s);
-        }
-
-        Map<Integer, String> result = callLemmatizerApi(inputMap, config.languageCodes);
-
-        // Apply results
-        Map<String, String> lemmaMap = dm.getStringifiedCleanedAndStrippedNGramToLemmatizedForm();
-        for (Integer key : inputMap.keySet()) {
-            String in = inputMap.get(key);
-            String out = result.getOrDefault(key, in);
-            lemmaMap.put(in, out);
-        }
-
-        for (NGram n : dm.getListOfnGramsGlobal()) {
-            String s = n.getCleanedAndStrippedNgramIfCondition(config.flattenToAscii);
-            n.setOriginalFormLemmatized(lemmaMap.getOrDefault(s, s));
-        }
-    }
-
-    private Map<Integer, String> callLemmatizerApi(Map<Integer, String> input, String langCodes) {
-        try {
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            ObjectOutputStream oos = new ObjectOutputStream(bos);
-            oos.writeObject(input);
-            oos.flush();
-            byte[] data = bos.toByteArray();
-
-            URI uri = new URI("http://localhost:9002/api/lemmatizer_light/map/" + langCodes);
-            HttpRequest req = HttpRequest.newBuilder().POST(HttpRequest.BodyPublishers.ofByteArray(data)).uri(uri).build();
-            HttpResponse<byte[]> resp = SHARED_CLIENT.send(req, HttpResponse.BodyHandlers.ofByteArray());
-
-            if (resp.statusCode() == 200) {
-                try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(resp.body()))) {
-                    return (Map<Integer, String>) ois.readObject();
-                }
-            }
-        } catch (Exception e) {
-            System.out.println("Lemmatizer API failed");
-        }
-        return new HashMap<>();
     }
 
     private Map<NGram, Long> countAndDeduplicate(List<NGram> list, int minFreq) {

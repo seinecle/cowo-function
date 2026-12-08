@@ -14,11 +14,30 @@ public class JobNotifier {
 
     private final String callbackURL;
     private final String jobId;
+    private final boolean historical;
     private static final HttpClient SHARED_CLIENT = HttpClient.newHttpClient();
 
     public JobNotifier(String callbackURL, String jobId) {
+        this(callbackURL, jobId, false);
+    }
+
+    /** Emits the progress messages understood by original CoWo clients. */
+    public static JobNotifier historical(String callbackURL, String jobId) {
+        return new JobNotifier(callbackURL, jobId, true);
+    }
+
+    private JobNotifier(String callbackURL, String jobId, boolean historical) {
+        this.historical = historical;
         this.callbackURL = callbackURL;
         this.jobId = jobId;
+    }
+
+    void report(CowoStage stage) {
+        if (historical) {
+            notify(stage.historicalMessage, stage.historicalPercent);
+        } else if (stage.translationKey != null) {
+            notify(stage.translationKey, stage.percent);
+        }
     }
 
     public void notify(String message, int progress) {
@@ -33,6 +52,21 @@ public class JobNotifier {
         joBuilder.add("progress", progress);
         joBuilder.add("jobId", jobId);
         
+        send(joBuilder.build().toString());
+    }
+
+    public void notifyFailure(String message, int progress) {
+        if (callbackURL == null || callbackURL.isBlank()) {
+            return;
+        }
+
+        JsonObjectBuilder joBuilder = Json.createObjectBuilder();
+        joBuilder.add("info", "FAILED");
+        joBuilder.add("message", message != null ? message : "");
+        joBuilder.add("function", "cowo");
+        joBuilder.add("progress", progress);
+        joBuilder.add("jobId", jobId);
+
         send(joBuilder.build().toString());
     }
 

@@ -10,12 +10,27 @@ Cowo (older version) was one of my first coding projects.
 It is very badly written and unmaintanable, this is why I dropped it.
 You can find the archived version of this older version [here](https://github.com/seinecle/Cowo).
 
-# What's new
+## Java API
 
-Cowo is meant to be called via an API. It is implemented in [Nocode Functions](https://nocodefunctions.com).
+Call `CowoFunction.analyze(CowoConfig)` with numbered input lines, language codes, stopwords and graph options. It returns GEXF text on success and a string beginning with `Error during analysis: ` on failure. The overload accepting a `JobNotifier` propagates analysis exceptions. A standalone call needs no callback URL.
+
+`TextMiningService` prepares and counts terms using the [lightweight lemmatizer](https://github.com/seinecle/umigon-lemmatizer-lightweight) and [Umigon stopwords](https://github.com/seinecle/umigon-static-files). `GephiGraphBuilder` counts co-occurrences, builds the graph and exports it. Concurrent Cowo jobs can analyze text independently. They take the same lock while creating, laying out and exporting their Gephi projects.
+
+## Dense graphs
+
+The minimum number of occurrences for a pair to survive is 2 below 50,000 distinct candidate pairs, 3 from 50,000, 4 from 80,000 and 5 from 110,000. The existing `minCoocFreq` argument is accepted for compatibility. The engine selects the threshold from the candidate count.
+
+If more than 50,000 pairs survive, the graph keeps at most 50 times the number of distinct terms in those pairs. The most frequent pairs take precedence. At the cutoff, endpoint labels break frequency ties.
+
+## Compatibility and checks
+
+In December 2025 the original HTTP route kept the old Java implementation when the workflow route adopted `CowoConfig`. Both routes now use this engine. The original route selects `CowoConfig.historical()` for its text filtering, ForceAtlas2 layout and GEXF export settings, and `JobNotifier.historical(...)` for its callback messages. The deprecated Java class `CowoFunction_god_class` forwards existing callers to the same engine. Make changes to text or graph processing in the shared classes.
+
+Run `mvn clean test` from the repository root. The [graph tests](src/test/java/net/clementlevallois/cowo/controller/CowoGraphTest.java) check lemmatized labels through both Java entry points and exercise the dense-graph cutoff with 50,403 candidate pairs.
 
 # License
-Apache v.2
+
+[MIT License](LICENCE.md).
 
 # Author and attribution
 

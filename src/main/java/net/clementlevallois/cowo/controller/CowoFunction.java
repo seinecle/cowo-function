@@ -21,20 +21,18 @@ public class CowoFunction {
      * Primary entry point using the Configuration Object.
      */
     public String analyze(CowoConfig config) {
-        // 1. Setup Services
-        // We pass the stored callbackUrl and jobId to the notifier
-        JobNotifier notifier = new JobNotifier(this.callbackUrl, this.jobId);
-        TextMiningService textService = new TextMiningService();
-        GephiGraphBuilder graphService = new GephiGraphBuilder();
-
-        // 2. Execute Pipeline
         try {
-            DataManager dm = textService.process(config, notifier);
-            return graphService.build(dm, config, notifier);
+            return analyze(config, new JobNotifier(callbackUrl, jobId));
         } catch (Exception e) {
             e.printStackTrace();
             return "Error during analysis: " + e.getMessage();
         }
+    }
+
+    /** Runs the common analysis with the caller's progress reporter and propagates failures. */
+    public String analyze(CowoConfig config, JobNotifier notifier) {
+        DataManager data = new TextMiningService().process(config, notifier);
+        return new GephiGraphBuilder().build(data, config, notifier);
     }
 
     /**
@@ -46,20 +44,8 @@ public class CowoFunction {
                           int minCooc, int minTerm, String corr, int maxNGram, boolean lemmatize) {
         
         CowoConfig config = new CowoConfig();
-        config.mapOfLines = lines;
-        config.languageCodes = langCodes;
-        config.userSuppliedStopwords = userStopwords;
-        config.minCharNumber = minChar;
-        config.replaceStopwords = repStop;
-        config.isScientificCorpus = isSci;
-        config.removeFirstNames = rmNames;
-        config.removeAccents = rmAccents;
-        config.minCoocFreq = minCooc;
-        config.minTermFreq = minTerm;
-        config.typeCorrection = corr;
-        config.maxNGram = maxNGram;
-        config.lemmatize = lemmatize;
-
+        config.setArguments(lines, langCodes, userStopwords, minChar, repStop, isSci, rmNames, rmAccents,
+                minCooc, minTerm, corr, maxNGram, lemmatize);
         return analyze(config);
     }
     
